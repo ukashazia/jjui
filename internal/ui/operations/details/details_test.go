@@ -110,7 +110,7 @@ func TestOperation_RefreshKeepsTheFocusOnTheChangeId(t *testing.T) {
 	operation := loadOperation(t, commandRunner, statusOutput)
 	operation.LeaveFiles()
 
-	operation.setItems(operation.createListItems(statusOutput))
+	operation.setItems(createListItems(statusOutput, "", ""))
 
 	assert.False(t, operation.FileFocused())
 }
@@ -136,6 +136,37 @@ func TestOperation_InitLoadsStatus(t *testing.T) {
 	require.Len(t, operation.files, 2)
 	assert.Equal(t, "file.txt", operation.files[0].fileName.Path())
 	assert.Equal(t, "newfile.txt", operation.files[1].fileName.Path())
+}
+
+func TestOperation_DeferredLoadIgnoresResultsForPreviousRevision(t *testing.T) {
+	commandRunner := test.NewTestCommandRunner(t)
+	commandRunner.Expect(jj.Snapshot())
+	commandRunner.Expect(jj.Status(revision)).SetOutput([]byte(statusOutput))
+	commandRunner.Expect(jj.Status("other")).SetOutput([]byte("<<file status_char::M>><<file:: >><<file display_diff_path::other.txt>>\n"))
+	t.Cleanup(commandRunner.Verify)
+
+	operation := NewOperation(test.NewTestContext(commandRunner), commit, newFakeChecks().fileChecks())
+	loadFirst := operation.Init()
+	assert.False(t, commandRunner.IsVerified(), "opening details should only schedule the load")
+	dl := render.NewDisplayContext()
+	operation.ViewRect(dl, layout.NewBox(layout.Rect(0, 0, 40, 2)))
+	screen := render.NewScreenBuffer(40, 2)
+	dl.Render(screen)
+	assert.Contains(t, screen.Render(), "Loading files")
+
+	firstResult := loadFirst()
+	loadOther := operation.Update(common.SelectionChangedMsg{
+		Item: common.SelectedRevision{ChangeId: "other", CommitId: "other-commit"},
+	})
+	operation.HandleIntent(intents.DetailsNavigate{Delta: 1})
+	operation.Update(firstResult)
+	assert.Empty(t, operation.files, "the old result must not populate the new file list")
+
+	test.SimulateModel(operation, loadOther)
+	require.Len(t, operation.files, 1)
+	assert.Equal(t, "other.txt", operation.files[0].fileName.Path())
+	assert.True(t, operation.FileFocused(), "down while loading should enter the list when ready")
+	assert.Nil(t, operation.cancelLoad)
 }
 
 func TestOperation_Restore(t *testing.T) {
@@ -304,7 +335,7 @@ func TestOperation_TogglesUseTheDisplayedChangeId(t *testing.T) {
 	operation.navigate(1, false)
 	test.SimulateModel(operation, func() tea.Msg { return intents.DetailsToggleSelect{} })
 
-	assert.Equal(t, []string{"other/newfile.txt"}, checks.toggles)
+	assert.Equal(t, []string{"other/file.txt"}, checks.toggles)
 }
 
 func TestOperation_OnlyTheDisplayedRevisionsChecksAreUsed(t *testing.T) {
@@ -441,7 +472,6 @@ func TestOperation_FilterNoMatchesRendersInsideDetails(t *testing.T) {
 }
 
 func TestOperation_createListItems(t *testing.T) {
-	operation := NewOperation(test.NewTestContext(test.NewTestCommandRunner(t)), commit, newFakeChecks().fileChecks())
 	// Captured from jj 0.46 running jj.Status on a child of a 3-parent merge.
 	content := "\x1b[38;5;2m<<log commit diff files map join file status_char::A>><<log commit diff files map join file:: >><<log commit diff files map join file display_diff_path::added.txt>><<log commit diff files map join::>>\n" +
 		"<<log commit diff files map join file status_char::D>><<log commit diff files map join file:: >><<log commit diff files map join file display_diff_path::deleted.txt>><<log commit diff files map join::>>\n" +
@@ -451,7 +481,7 @@ func TestOperation_createListItems(t *testing.T) {
 		"<<log commit conflicted_files map join conflicted_file path::three.txt>><<log commit conflicted_files map join conflicted_file:: >><<log commit conflicted_files map join conflicted_file conflict_side_count::3>><<log commit conflicted_files map join::>>\n" +
 		"<<log commit conflicted_files map join conflicted_file path::two.txt>><<log commit conflicted_files map join conflicted_file:: >><<log commit conflicted_files map join conflicted_file conflict_side_count::2>><<log commit::>>\x1b[39m\n"
 
-	got := operation.createListItems(content)
+	got := createListItems(content, "", "")
 
 	assert.Equal(t, []*item{
 		{status: Added, name: "added.txt", fileName: jj.NewFileName("added.txt")},
@@ -464,11 +494,10 @@ func TestOperation_createListItems(t *testing.T) {
 }
 
 func TestOperation_createListItemsListsConflictsOfRevisionWithEmptyDiff(t *testing.T) {
-	operation := NewOperation(test.NewTestContext(test.NewTestCommandRunner(t)), commit, newFakeChecks().fileChecks())
 	content := "<<log commit::>>\n" +
 		"<<log commit conflicted_files map join conflicted_file path::has space.txt>><<log commit conflicted_files map join conflicted_file:: >><<log commit conflicted_files map join conflicted_file conflict_side_count::2>><<log commit::>>\n"
 
-	got := operation.createListItems(content)
+	got := createListItems(content, "", "")
 
 	assert.Equal(t, []*item{
 		{status: Unchanged, name: "has space.txt", fileName: jj.NewFileName("has space.txt"), conflict: true, conflictSides: 2},
@@ -482,7 +511,7 @@ func TestOperationDisplaysWorkingDirectoryRelativeNamesButSelectsRepositoryPath(
 	ctx.WorkingDirectory = "/work/repo/internal"
 	operation := NewOperation(ctx, commit, newFakeChecks().fileChecks())
 
-	items := operation.createListItems("<<file status_char::M>><<file:: >><<file display_diff_path::internal/ui/details.go>>\n")
+	items := createListItems("<<file status_char::M>><<file:: >><<file display_diff_path::internal/ui/details.go>>\n", ctx.Location, ctx.WorkingDirectory)
 	require.Len(t, items, 1)
 	assert.Equal(t, "ui/details.go", items[0].name)
 	assert.Equal(t, "internal/ui/details.go", items[0].fileName.Path())

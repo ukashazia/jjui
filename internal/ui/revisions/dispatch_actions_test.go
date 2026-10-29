@@ -35,9 +35,10 @@ func TestHandleIntent_RevisionsModeOpeners(t *testing.T) {
 	}
 	model.updateGraphRows(labelled, "a", true)
 
-	_, handled := model.HandleIntent(intents.OpenDetails{})
+	cmd, handled := model.HandleIntent(intents.OpenDetails{})
 	assert.True(t, handled, "open_details should be handled by revisions")
 	assert.Equal(t, "details", model.CurrentOperation().Name())
+	test.SimulateModel(model, cmd)
 
 	model.Update(intents.RevisionsObjectNode{})
 	assert.Equal(t, "normal", model.CurrentOperation().Name(), "leaving the change id closes details")
