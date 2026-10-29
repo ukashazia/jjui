@@ -69,6 +69,8 @@ type Model struct {
 	output                 string
 	err                    error
 	quickSearch            string
+	searchSession          *historySearchSession
+	pendingSearch          *historySearch
 	previousOpLogId        string
 	isLoading              bool
 	displayContextRenderer *DisplayContextRenderer
@@ -92,6 +94,7 @@ type revisionReloadState struct {
 	tag              uint64
 	selectedRevision string
 	keepSelections   bool
+	minimumRows      int
 	// focusedBookmark is followed to wherever it points after the reload.
 	focusedBookmark *textObject
 }
@@ -132,8 +135,10 @@ func newViewportScrollMsg(msg tea.MouseMsg) tea.Msg {
 }
 
 type updateRevisionsMsg struct {
-	rows []parser.Row
-	tag  uint64
+	rows   []parser.Row
+	tag    uint64
+	err    error
+	output string
 }
 
 type streamingReadyMsg struct {
@@ -704,10 +709,8 @@ func (m *Model) Update(msg tea.Msg) tea.Cmd {
 	case target_picker.TargetPickerCancelMsg:
 		return m.popLayer()
 	case common.QuickSearchMsg:
-		m.quickSearch = strings.ToLower(string(msg))
-		cmd := m.quickSearchFrom(0, false)
 		m.resetOperations()
-		return cmd
+		return m.startHistorySearch(string(msg))
 	case common.CommandCompletedMsg:
 		m.output = msg.Output
 		m.err = msg.Err
@@ -737,6 +740,9 @@ func (m *Model) Update(msg tea.Msg) tea.Cmd {
 		if msg.tag != m.tag.Load() {
 			return nil
 		}
+		if msg.err != nil {
+			return m.failRevisionLoad(msg.output, msg.err)
+		}
 		previousSelectedRevision := m.SelectedRevision()
 		m.isLoading = false
 		reloadState := revisionReloadState{}
@@ -749,7 +755,7 @@ func (m *Model) Update(msg tea.Msg) tea.Cmd {
 			selectedRevision = commitId
 		}
 		m.updateGraphRows(msg.rows, selectedRevision, !reloadState.keepSelections)
-		cmds := []tea.Cmd{m.highlightChanges, func() tea.Msg {
+		cmds := []tea.Cmd{m.continueHistorySearch(), m.highlightChanges, func() tea.Msg {
 			return common.UpdateRevisionsSuccessMsg{}
 		}}
 		if cmd := m.operationSelectionChanged(previousSelectedRevision); cmd != nil {
@@ -771,14 +777,8 @@ func (m *Model) Update(msg tea.Msg) tea.Cmd {
 
 		if msg.err != nil && msg.streamer == nil {
 			m.hasMore = false
-			m.isLoading = false
 			m.requestInFlight = false
-			return func() tea.Msg {
-				return common.UpdateRevisionsFailedMsg{
-					Err:    msg.err,
-					Output: msg.output,
-				}
-			}
+			return m.failRevisionLoad(msg.output, msg.err)
 		}
 
 		m.streamer = msg.streamer
@@ -810,22 +810,21 @@ func (m *Model) Update(msg tea.Msg) tea.Cmd {
 		}
 		return tea.Batch(cmds...)
 	case appendRowsBatchMsg:
-		m.requestInFlight = false
-
 		if msg.tag != m.tag.Load() {
 			return nil
 		}
+		m.requestInFlight = false
 		m.offScreenRows = append(m.offScreenRows, msg.rows...)
 		m.hasMore = msg.hasMore
 		m.isLoading = m.hasMore && len(m.offScreenRows) > 0
 
-		if m.hasMore {
+		if m.hasMore && m.pendingSearch == nil {
 			// keep requesting rows until we reach the initial load count or the current cursor position
 			lastRowIndex := m.displayContextRenderer.GetLastRowIndex()
-			if len(m.offScreenRows) < m.cursor+1 || len(m.offScreenRows) < lastRowIndex+1 {
+			if len(m.offScreenRows) < max(m.cursor+1, lastRowIndex+1, m.pendingReload.minimumRows) {
 				return m.requestMoreRows(msg.tag)
 			}
-		} else if m.streamer != nil {
+		} else if !m.hasMore && m.streamer != nil {
 			m.streamer.Close()
 		}
 
@@ -877,7 +876,7 @@ func (m *Model) Update(msg tea.Msg) tea.Cmd {
 			}
 		}
 
-		cmds := []tea.Cmd{m.highlightChanges}
+		cmds := []tea.Cmd{m.continueHistorySearch(), m.highlightChanges}
 		if len(m.offScreenRows) > 0 {
 			cmds = append(cmds, func() tea.Msg {
 				return common.UpdateRevisionsSuccessMsg{}
@@ -1090,10 +1089,9 @@ func (m *Model) HandleIntent(intent intents.Intent) (tea.Cmd, bool) {
 		if intent.Reverse {
 			offset = -1
 		}
-		return m.quickSearchFrom(m.cursor+offset, intent.Reverse), true
+		return m.seekHistorySearch(m.cursor+offset, intent.Reverse), true
 	case intents.RevisionsQuickSearchClear:
-		m.quickSearch = ""
-		return nil, true
+		return m.clearHistorySearch(), true
 	}
 	return nil, false
 }
@@ -1143,6 +1141,21 @@ func (m *Model) startWorkspaceAdd(intent intents.OpenAddWorkspace) tea.Cmd {
 }
 
 func (m *Model) refresh(intent intents.Refresh) tea.Cmd {
+	// An explicit revset change ends the temporary full-history view.
+	if m.searchSession != nil && m.context.CurrentRevset != historySearchRevset {
+		m.searchSession = nil
+		m.pendingSearch = nil
+		m.quickSearch = ""
+	}
+	if m.streamer != nil {
+		m.streamer.Close()
+		m.streamer = nil
+	}
+	m.requestInFlight = false
+	m.hasMore = false
+	if m.pendingSearch != nil {
+		m.pendingSearch = &historySearch{}
+	}
 	if !intent.KeepSelections {
 		detailsOpen := m.detailsOpen()
 		m.checked = slices.DeleteFunc(m.checked, func(c checkedObject) bool { return c.kind != textObjectFile || !detailsOpen })
@@ -1162,10 +1175,14 @@ func (m *Model) refresh(intent intents.Refresh) tea.Cmd {
 	if obj := m.focusedTextObject(); intent.SelectedRevision == "" && obj != nil && obj.Kind == textObjectBookmark {
 		m.pendingReload.focusedBookmark = obj
 	}
-	if config.Current.Revisions.LogBatching {
-		return tea.Batch(m.loadStreaming(m.context.CurrentRevset, currentTag), m.loadTrackingState(currentTag))
+	limit := config.Current.Limit
+	if m.searchSession != nil {
+		limit = 0
 	}
-	return tea.Batch(m.load(m.context.CurrentRevset, currentTag), m.loadTrackingState(currentTag))
+	if config.Current.Revisions.LogBatching {
+		return tea.Batch(m.loadStreaming(m.context.CurrentRevset, limit, currentTag), m.loadTrackingState(currentTag))
+	}
+	return tea.Batch(m.load(m.context.CurrentRevset, limit, currentTag), m.loadTrackingState(currentTag))
 }
 
 func (m *Model) openDetails(_ intents.OpenDetails) tea.Cmd {
@@ -1578,6 +1595,9 @@ func (m *Model) ViewRect(dl *render.DisplayContext, box layout.Box) {
 		content := ""
 		if m.isLoading {
 			content = lipgloss.Place(box.R.Dx(), box.R.Dy(), lipgloss.Center, lipgloss.Center, "loading")
+			if m.pendingSearch != nil {
+				content = lipgloss.Place(box.R.Dx(), box.R.Dy(), lipgloss.Center, lipgloss.Center, "Searching repository history…")
+			}
 		} else {
 			content = lipgloss.Place(box.R.Dx(), box.R.Dy(), lipgloss.Center, lipgloss.Center, "(no matching revisions)")
 		}
@@ -1634,18 +1654,25 @@ func (m *Model) ViewRect(dl *render.DisplayContext, box layout.Box) {
 	for _, layer := range m.layers {
 		layer.ViewRect(dl, box)
 	}
+	if m.pendingSearch != nil && m.InNormalMode() && box.R.Dy() > 0 {
+		status := layout.Rect(box.R.Min.X, box.R.Max.Y-1, box.R.Dx(), 1)
+		dl.AddFill(status, ' ', textStyle, 1)
+		dl.Text(status.Min.X, status.Min.Y, 1).
+			Styled("Searching repository history…", textStyle.MaxWidth(status.Dx())).Done()
+	}
 
 	// Reset the flag after ensuring cursor is visible
 	m.ensureCursorView = false
 }
 
-func (m *Model) load(revset string, tag uint64) tea.Cmd {
+func (m *Model) load(revset string, limit int, tag uint64) tea.Cmd {
 	return func() tea.Msg {
-		output, err := m.context.RunCommandImmediate(jj.Log(revset, config.Current.Limit, m.context.JJConfig.Templates.Log))
+		output, err := m.context.RunCommandImmediate(jj.Log(revset, limit, m.context.JJConfig.Templates.Log))
 		if err != nil {
-			return common.UpdateRevisionsFailedMsg{
-				Err:    err,
-				Output: string(output),
+			return updateRevisionsMsg{
+				tag:    tag,
+				err:    err,
+				output: string(output),
 			}
 		}
 		rows := parser.ParseRows(bytes.NewReader(output))
@@ -1656,13 +1683,21 @@ func (m *Model) load(revset string, tag uint64) tea.Cmd {
 	}
 }
 
-func (m *Model) loadStreaming(revset string, tag uint64) tea.Cmd {
+func (m *Model) failRevisionLoad(output string, err error) tea.Cmd {
+	m.isLoading = false
+	m.pendingReload = revisionReloadState{}
+	return tea.Batch(m.clearHistorySearch(), func() tea.Msg {
+		return common.UpdateRevisionsFailedMsg{Output: output, Err: err}
+	})
+}
+
+func (m *Model) loadStreaming(revset string, limit int, tag uint64) tea.Cmd {
 	return func() tea.Msg {
 		if m.tag.Load() != tag {
 			return nil
 		}
 
-		streamer, err := graph.NewGraphStreamer(context.Background(), m.context, revset, m.context.JJConfig.Templates.Log)
+		streamer, err := graph.NewGraphStreamer(context.Background(), m.context, revset, limit, m.context.JJConfig.Templates.Log)
 		var errMsg string
 		if err != nil {
 			if err == io.EOF {
@@ -1732,30 +1767,12 @@ func (m *Model) selectRevisionExact(revision string) int {
 	})
 }
 
-// quickSearchFrom moves the cursor to the next row matching the quick search,
-// wrapping around only once every row is loaded.
-func (m *Model) quickSearchFrom(start int, backward bool) tea.Cmd {
-	return m.seekRow(func(more bool) (tea.Cmd, bool) {
-		if !more {
-			items := make([]screen.Searchable, len(m.rows))
-			for i := range m.rows {
-				items[i] = &m.rows[i]
-			}
-			m.SetCursor(common.CircularSearch(items, m.quickSearch, start, m.cursor, backward))
-			return nil, true
-		}
-		delta := 1
-		if backward {
-			delta = -1
-		}
-		for i := start; i >= 0 && i < len(m.rows); i += delta {
-			if common.MatchesQuery(&m.rows[i], m.quickSearch) {
-				m.SetCursor(i)
-				return nil, true
-			}
-		}
-		return nil, false
-	})
+func (m *Model) search(startIndex int, backward bool) int {
+	items := make([]screen.Searchable, len(m.rows))
+	for i := range m.rows {
+		items[i] = &m.rows[i]
+	}
+	return common.CircularSearch(items, m.quickSearch, startIndex, -1, backward)
 }
 
 // seekBookmark loads rows until the bookmark shows up, which is the whole log

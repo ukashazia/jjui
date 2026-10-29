@@ -65,6 +65,8 @@ func TestQuickSearch_UpdatesSelection(t *testing.T) {
 	ctx := test.NewTestContext(test.NewTestCommandRunner(t))
 	model := New(ctx)
 	model.updateGraphRows(searchableRows, "first", true)
+	model.searchSession = &historySearchSession{}
+	ctx.CurrentRevset = historySearchRevset
 
 	selectedChangeID := func() string {
 		selected, ok := model.Selection().Highlighted.(common.SelectedRevision)
