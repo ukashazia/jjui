@@ -1,6 +1,7 @@
 package details
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 	"strings"
@@ -14,7 +15,7 @@ import (
 	"github.com/idursun/jjui/internal/ui/actions"
 	"github.com/idursun/jjui/internal/ui/common"
 	"github.com/idursun/jjui/internal/ui/confirmation"
-	"github.com/idursun/jjui/internal/ui/context"
+	appContext "github.com/idursun/jjui/internal/ui/context"
 	"github.com/idursun/jjui/internal/ui/intents"
 	"github.com/idursun/jjui/internal/ui/layout"
 	"github.com/idursun/jjui/internal/ui/operations"
@@ -22,8 +23,12 @@ import (
 	"github.com/idursun/jjui/internal/ui/theme"
 )
 
-type updateCommitStatusMsg struct {
-	summary string
+type FilesLoadedMsg struct {
+	operation *Operation
+	requestID uint64
+	files     []*item
+	output    string
+	err       error
 }
 
 type filterState uint8
@@ -51,12 +56,15 @@ type FileChecks struct {
 
 type Operation struct {
 	*DetailsList
-	context      *context.MainContext
+	context      *appContext.MainContext
 	Current      *jj.Commit
 	revision     *jj.Commit
 	confirmation *confirmation.Model
 	filterInput  textinput.Model
 	filterState  filterState
+	loadID       uint64
+	cancelLoad   context.CancelFunc
+	enterOnLoad  bool
 }
 
 func (s *Operation) IsOverlay() bool {
@@ -116,9 +124,22 @@ func (s *Operation) Update(msg tea.Msg) tea.Cmd {
 			return nil
 		}
 		return s.setSelectedRevision(&jj.Commit{ChangeId: selected.ChangeId, CommitId: selected.CommitId})
-	case updateCommitStatusMsg:
-		items := s.createListItems(msg.summary)
-		s.setItems(items)
+	case FilesLoadedMsg:
+		if msg.operation != s || msg.requestID != s.loadID || s.cancelLoad == nil {
+			return nil
+		}
+		enter := s.enterOnLoad
+		s.enterOnLoad = false
+		s.CancelLoad()
+		if msg.err != nil {
+			return func() tea.Msg {
+				return common.CommandCompletedMsg{Output: msg.output, Err: msg.err}
+			}
+		}
+		s.setItems(msg.files)
+		if enter && !s.FileFocused() {
+			s.navigate(1, false)
+		}
 		return nil
 	default:
 		var cmds []tea.Cmd
@@ -197,6 +218,10 @@ func (s *Operation) HandleIntent(intent intents.Intent) (tea.Cmd, bool) {
 		}
 		return nil, false
 	case intents.DetailsNavigate:
+		if s.cancelLoad != nil && s.Len() == 0 {
+			s.enterOnLoad = intent.Delta > 0
+			return nil, true
+		}
 		s.navigate(intent.Delta, intent.IsPage)
 		return nil, true
 	case intents.DetailsClose:
@@ -349,8 +374,8 @@ func (s *Operation) FileFocused() bool {
 	return s.current() != nil
 }
 
-func (s *Operation) selectedFile(file jj.FileName) context.SelectedFile {
-	return context.SelectedFile{
+func (s *Operation) selectedFile(file jj.FileName) appContext.SelectedFile {
+	return appContext.SelectedFile{
 		ChangeId: s.revision.GetChangeId(),
 		CommitId: s.revision.CommitId,
 		File:     file,
@@ -375,6 +400,10 @@ func (s *Operation) setSelectedRevision(commit *jj.Commit) tea.Cmd {
 		return nil
 	}
 	if !sameRevision {
+		if s.revision.GetChangeId() != commit.GetChangeId() {
+			s.setItems(nil)
+			s.enterOnLoad = false
+		}
 		s.revision = commit
 		return s.load(commit.GetChangeId())
 	}
@@ -441,7 +470,10 @@ func (s *Operation) renderIntoRect(dl *render.DisplayContext, rect layout.Rectan
 		if visibleLen == 0 {
 			dimmedStyle := theme.DefaultPalette.Get("revisions", "details", "dimmed", false)
 			message := "No matching files"
-			if s.Len() == 0 {
+			switch {
+			case s.cancelLoad != nil:
+				message = "Loading files…"
+			case s.Len() == 0:
 				message = "No changes"
 			}
 			dl.AddDraw(layout.Rect(rect.Min.X, contentY, rect.Dx(), 1), dimmedStyle.Render(message), 0)
@@ -519,7 +551,7 @@ func (s *Operation) getSelectedFiles(allowVirtualSelection bool) []jj.FileName {
 	return selectedFiles
 }
 
-func (s *Operation) createListItems(content string) []*item {
+func createListItems(content, location, workingDirectory string) []*item {
 	var items []*item
 	seen := map[string]*item{}
 	segments := screen.ParseLabelledFromReader(strings.NewReader(content))
@@ -544,7 +576,7 @@ func (s *Operation) createListItems(content string) []*item {
 			}
 			it := &item{
 				status:        fileStatus,
-				name:          summary.Display(s.context.Location, s.context.WorkingDirectory),
+				name:          summary.Display(location, workingDirectory),
 				fileName:      summary.FileName,
 				conflict:      fields.conflicted,
 				conflictSides: fields.sides,
@@ -560,7 +592,7 @@ func (s *Operation) createListItems(content string) []*item {
 			fileName := jj.NewFileName(fields.path)
 			it := &item{
 				status:        Unchanged,
-				name:          fileName.Display(s.context.Location, s.context.WorkingDirectory),
+				name:          fileName.Display(location, workingDirectory),
 				fileName:      fileName,
 				conflict:      true,
 				conflictSides: fields.sides,
@@ -604,26 +636,46 @@ func labelledFields(line []*screen.Segment) statusFields {
 	return f
 }
 
-func (s *Operation) load(revision string) tea.Cmd {
-	output, err := s.context.RunCommandImmediate(jj.Snapshot())
-	if err == nil {
-		output, err = s.context.RunCommandImmediate(jj.Status(revision))
-		if err == nil {
-			return func() tea.Msg {
-				summary := string(output)
-				return updateCommitStatusMsg{summary}
-			}
-		}
-	}
-	return func() tea.Msg {
-		return common.CommandCompletedMsg{
-			Output: string(output),
-			Err:    err,
-		}
+// CancelLoad stops a pending file list request.
+func (s *Operation) CancelLoad() {
+	if s.cancelLoad != nil {
+		s.cancelLoad()
+		s.cancelLoad = nil
 	}
 }
 
-func NewOperation(context *context.MainContext, selected *jj.Commit, checks FileChecks) *Operation {
+func (s *Operation) load(revision string) tea.Cmd {
+	s.CancelLoad()
+	ctx, cancel := context.WithCancel(context.Background())
+	s.cancelLoad = cancel
+	s.loadID++
+	requestID := s.loadID
+	location, workingDirectory := s.context.Location, s.context.WorkingDirectory
+	// A snapshot may modify the working copy. Let it finish if it has already started.
+	snapshot := s.context.PrepareImmediateCommand(context.Background(), jj.Snapshot())
+	status := s.context.PrepareImmediateCommand(ctx, jj.Status(revision))
+	return func() tea.Msg {
+		if ctx.Err() != nil {
+			return nil
+		}
+		output, err := snapshot()
+		if err == nil {
+			output, err = status()
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
+		msg := FilesLoadedMsg{operation: s, requestID: requestID, err: err}
+		if err != nil {
+			msg.output = string(output)
+		} else {
+			msg.files = createListItems(string(output), location, workingDirectory)
+		}
+		return msg
+	}
+}
+
+func NewOperation(context *appContext.MainContext, selected *jj.Commit, checks FileChecks) *Operation {
 	filterInput := textinput.New()
 	filterInput.Prompt = "/ "
 	filterInput.CharLimit = 0

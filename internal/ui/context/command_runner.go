@@ -22,6 +22,7 @@ import (
 type CommandRunner interface {
 	RunCommandImmediate(args []string) ([]byte, error)
 	RunCommandImmediateWithEnv(args []string, env []string) ([]byte, error)
+	PrepareImmediateCommand(ctx context.Context, args []string) func() ([]byte, error)
 	RunCommandStreaming(ctx context.Context, args []string) (*StreamingCommand, error)
 	RunCommand(args []string, continuations ...tea.Cmd) tea.Cmd
 	RunCommandWithInput(args []string, input string, continuations ...tea.Cmd) tea.Cmd
@@ -40,6 +41,19 @@ func (a *MainCommandRunner) RunCommandImmediateWithEnv(args []string, env []stri
 	if len(env) > 0 {
 		c.Env = append(os.Environ(), env...)
 	}
+	return commandOutput(c)
+}
+
+// PrepareImmediateCommand creates a command to run once, using the current workspace.
+func (a *MainCommandRunner) PrepareImmediateCommand(ctx context.Context, args []string) func() ([]byte, error) {
+	c := exec.CommandContext(ctx, "jj", args...)
+	c.Dir = a.Location
+	return func() ([]byte, error) {
+		return commandOutput(c)
+	}
+}
+
+func commandOutput(c *exec.Cmd) ([]byte, error) {
 	if output, err := c.Output(); err != nil {
 		if exitError, ok := errors.AsType[*exec.ExitError](err); ok {
 			return nil, stderrError(string(exitError.Stderr))

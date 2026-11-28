@@ -86,6 +86,15 @@ func (t *CommandRunner) RunCommandImmediateWithEnv(args []string, env []string) 
 	return nil, nil
 }
 
+func (t *CommandRunner) PrepareImmediateCommand(ctx context.Context, args []string) func() ([]byte, error) {
+	return func() ([]byte, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return t.RunCommandImmediate(args)
+	}
+}
+
 func (t *CommandRunner) RunCommandStreaming(_ context.Context, args []string) (*appContext.StreamingCommand, error) {
 	reader, err := t.RunCommandImmediate(args)
 	return &appContext.StreamingCommand{

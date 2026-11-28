@@ -1234,7 +1234,7 @@ func Test_Update_OperationScopedConfiguredActionOverridesBuiltInIntent(t *testin
 
 	_, model := newModelWithRevision(t, commandRunner)
 
-	model.Update(intents.OpenDetails{})
+	test.SimulateModel(model, model.Update(intents.OpenDetails{}))
 	require.Equal(t, "details", model.revisions.CurrentOperation().Name(), "details operation should be active")
 
 	cmd := model.Update(common.DispatchActionMsg{Action: "revisions.details.refresh"})
@@ -1305,16 +1305,19 @@ func Test_Update_AnnotationShowOpensTopLevelAnnotationView(t *testing.T) {
 func Test_Update_DiffEscClosesDiffAndRestoresDetails(t *testing.T) {
 	commandRunner := test.NewTestCommandRunner(t)
 	commandRunner.Expect(jj.Snapshot())
-	commandRunner.Expect(jj.Status("abc123"))
+	commandRunner.Expect(jj.Status("abc123")).SetOutput([]byte("<<file status_char::M>><<file:: >><<file display_diff_path::file.txt>>\n"))
 	defer commandRunner.Verify()
 
 	_, model := newModelWithRevision(t, commandRunner)
+	model.width, model.height = 80, 10
 
-	model.Update(intents.OpenDetails{})
+	loadFiles := model.Update(intents.OpenDetails{})
 	require.Equal(t, "details", model.revisions.CurrentOperation().Name(), "details operation should be active")
+	require.Contains(t, model.View(), "Loading files")
 
 	model.Update(intents.DiffShow{Content: "diff content"})
 	require.NotNil(t, layerOf[*diff.Model](model), "diff should open over details")
+	test.SimulateModel(model, loadFiles)
 
 	cmd := model.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
 	require.NotNil(t, cmd, "esc in diff should close diff")
@@ -1324,6 +1327,7 @@ func Test_Update_DiffEscClosesDiffAndRestoresDetails(t *testing.T) {
 	model.Update(closeMsg)
 	assert.Nil(t, layerOf[*diff.Model](model), "diff should close after esc")
 	assert.Equal(t, "details", model.revisions.CurrentOperation().Name(), "details should remain active after closing diff")
+	assert.Contains(t, model.View(), "file.txt")
 }
 
 func Test_Update_OpenTargetPickerWhileDiffActiveCreatesRootOverlay(t *testing.T) {
@@ -1694,7 +1698,7 @@ func Test_Update_LuaDetailsCloseJumpParentOpenDetailsSequencesActions(t *testing
 	require.NotNil(t, model.revisions.SelectedRevision())
 	require.Equal(t, "child", model.revisions.SelectedRevision().GetChangeId())
 
-	model.Update(intents.OpenDetails{})
+	test.SimulateModel(model, model.Update(intents.OpenDetails{}))
 	require.Equal(t, "details", model.revisions.CurrentOperation().Name(), "details operation should be active")
 
 	cmd := model.Update(common.RunLuaScriptMsg{Script: `

@@ -293,6 +293,9 @@ func (m *Model) resetOperations() {
 
 // setBase is the only place that replaces baseOp; file checks live only as long as details.
 func (m *Model) setBase(op operations.Operation) {
+	if previous, ok := m.baseOp.(*details.Operation); ok {
+		previous.CancelLoad()
+	}
 	if _, ok := op.(*details.Operation); !ok {
 		m.checked = slices.DeleteFunc(m.checked, func(c checkedObject) bool { return c.kind == textObjectFile })
 		// The change id stays focused only while its details are shown.
@@ -633,6 +636,8 @@ func (m *Model) Update(msg tea.Msg) tea.Cmd {
 	}
 
 	switch msg := msg.(type) {
+	case details.FilesLoadedMsg:
+		return m.baseOperation().Update(msg)
 	case intents.Intent:
 		cmd, _ := m.HandleIntent(msg)
 		return cmd
