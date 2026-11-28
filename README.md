@@ -19,6 +19,15 @@ You can change revset while enjoying auto-complete and signature help while typi
 
 ![GIF](https://raw.github.com/idursun/jjui/docs/public/gifs/jjui_revset.gif)
 
+### Search repository history
+
+Press `/`, enter text, and press Enter to search the rendered log text across all
+visible repository history, including revisions outside the current revset or
+revision limit. Search temporarily expands the graph to `all()` and, with log
+batching enabled, loads older revisions as needed. Use `'` for the next match and
+`"` for the previous match. Esc clears the search and restores the previous revset
+and selection. Hidden or abandoned revisions are not included.
+
 ### Rebase
 You can rebase a revision or a branch onto another revision in the revision tree.
 
